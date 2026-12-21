@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WhatsApp browser check</title>
+<style>
+:root{--bg:#fff;--fg:#14231f;--line:#c9d6d1;--accent:#0b6b57;--on:#fff;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#101a17;--fg:#e7f0ed;--line:#34453f;--accent:#5fd0b4;--on:#06211a}}
+body{margin:0 auto;max-width:34rem;padding:16px 16px calc(24px + env(safe-area-inset-bottom));font:16px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+h1{font-size:1.4rem}h2{font-size:1.1rem;border-top:1px solid var(--line);padding-top:16px}
+button,.file{display:inline-block;font:inherit;min-height:44px;padding:8px 14px;margin:4px 4px 4px 0;border:0;border-radius:8px;background:var(--accent);color:var(--on)}
+button:disabled{opacity:.4}
+video,img{width:100%;border-radius:8px;margin-top:8px}
+pre,textarea{width:100%;box-sizing:border-box;font:12px/1.4 ui-monospace,monospace;white-space:pre-wrap;word-break:break-all;background:transparent;color:inherit;border:1px solid var(--line);border-radius:8px;padding:8px}
+input[type=file]{display:block;margin:8px 0;max-width:100%}
+</style>
+</head>
+<body>
+<h1>WhatsApp browser check</h1>
+<p>Open this from the WhatsApp message button, run each test, then copy the report.</p>
+
+<h2>Camera preview</h2>
+<button id="start">Start camera</button><button id="shot" disabled>Capture</button><button id="stop">Stop</button>
+<video id="video" playsinline autoplay muted hidden></video>
+<img id="photo" alt="Captured photo" hidden>
+
+<h2>Native camera (file input)</h2>
+<input id="file" type="file" accept="image/*" capture="user">
+<img id="filePhoto" alt="Photo from file input" hidden>
+
+<h2>Location</h2>
+<button id="once">Get location</button><button id="watch">Start watching</button><button id="unwatch">Stop watching</button>
+
+<h2>Report</h2>
+<button id="copy">Copy report</button>
+<textarea id="report" rows="14" readonly></textarea>
+
+<script>
+const $ = id => document.getElementById(id);
+const report = {
+  env: {
+    userAgent: navigator.userAgent,
+    androidWebViewToken: /; wv\)/.test(navigator.userAgent),
+    secureContext: window.isSecureContext,
+    inIframe: window.top !== window,
+    getUserMedia: !!navigator.mediaDevices?.getUserMedia,
+    geolocation: 'geolocation' in navigator,
+    permissionsApi: !!navigator.permissions
+  },
+  log: []
+};
+const render = () => $('report').value = JSON.stringify(report, null, 2);
+function log(event, data = {}) {
+  report.log.push({ t: new Date().toISOString(), event, ...data });
+  render();
+}
+
+// Permissions API is only a hint; some WebViews lack it or report "prompt" forever.
+async function permissionState(name) {
+  try { return (await navigator.permissions.query({ name })).state; }
+  catch { return 'unknown'; }
+}
+
+/* Camera */
+let stream = null, request = 0;
+
+function stopCamera() {
+  request++;
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  $('video').hidden = true;
+  $('shot').disabled = true;
+}
+
+async function startCamera() {
+  stopCamera();
+  const mine = request;
+  if (!navigator.mediaDevices?.getUserMedia)
+    return log('camera_unsupported', { next: 'use the file input' });
+  log('camera_request', { permission: await permissionState('camera') });
+
+  // If the host app never answers, the promise can hang, so warn after 15 s.
+  const timer = setTimeout(() => log('camera_no_answer', { next: 'use the file input' }), 15000);
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }
+    });
+    if (mine !== request) return s.getTracks().forEach(t => t.stop());
+    stream = s;
+    $('video').srcObject = s;
+    $('video').hidden = false;
+    await $('video').play();
+    log('camera_ok', s.getVideoTracks()[0].getSettings());
+  } catch (e) {
+    const hint = {
+      NotAllowedError: 'Denied by user, OS, host app or Permissions-Policy',
+      NotFoundError: 'No camera found',
+      NotReadableError: 'Camera busy in another app or call',
+      OverconstrainedError: 'Constraints unsupported',
+      SecurityError: 'Blocked by security settings'
+    }[e.name] || 'Unexpected error';
+    log('camera_error', { name: e.name, message: e.message, hint });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+$('video').onloadedmetadata = () => $('shot').disabled = false;
+$('start').onclick = startCamera;
+$('stop').onclick = stopCamera;
+$('shot').onclick = () => {
+  const v = $('video');
+  if (!v.videoWidth) return log('capture_not_ready');
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0);
+  c.toBlob(blob => {
+    if (!blob) return log('capture_failed');
+    showImage($('photo'), blob);
+    log('capture_ok', { bytes: blob.size, width: c.width, height: c.height });
+    // Upload here: const fd = new FormData(); fd.append('photo', blob, 'in.jpg');
+  }, 'image/jpeg', 0.85);
+};
+
+function showImage(img, blob) {
+  if (img.src) URL.revokeObjectURL(img.src);
+  img.src = URL.createObjectURL(blob);
+  img.hidden = false;
+}
+
+$('file').onclick = () => { stopCamera(); log('file_tapped'); };
+$('file').onchange = e => {
+  const f = e.target.files[0];
+  if (!f) return log('file_cancelled');
+  showImage($('filePhoto'), f);
+  // lastModified far in the past suggests a gallery pick (a hint, not proof).
+  log('file_ok', { type: f.type, bytes: f.size, ageSeconds: Math.round((Date.now() - f.lastModified) / 1000) });
+};
+
+/* Location */
+let watchId = null, watchTimer = null;
+const geoOptions = { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 };
+
+const fix = p => ({
+  latitude: p.coords.latitude,
+  longitude: p.coords.longitude,
+  accuracyMetres: p.coords.accuracy,
+  timestamp: new Date(p.timestamp).toISOString()
+});
+const geoError = e => log('location_error', {
+  code: e.code,
+  meaning: ['', 'permission denied', 'position unavailable', 'timeout'][e.code],
+  message: e.message
+});
+
+// The API's own timeout may not run while a permission request is unanswered.
+function watchdog() {
+  return setTimeout(() => log('location_no_answer', { next: 'request location in chat' }), 25000);
+}
+
+$('once').onclick = async () => {
+  if (!navigator.geolocation) return log('location_unsupported');
+  log('location_request', { permission: await permissionState('geolocation') });
+  const timer = watchdog();
+  navigator.geolocation.getCurrentPosition(
+    p => { clearTimeout(timer); log('location_ok', fix(p)); },
+    e => { clearTimeout(timer); geoError(e); },
+    geoOptions
+  );
+};
+
+function stopWatch() {
+  clearTimeout(watchTimer);
+  if (watchId !== null) {
+    navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    log('watch_stopped');
+  }
+}
+
+$('watch').onclick = () => {
+  if (!navigator.geolocation) return log('location_unsupported');
+  stopWatch();
+  watchTimer = watchdog();
+  watchId = navigator.geolocation.watchPosition(
+    p => { clearTimeout(watchTimer); log('watch_update', fix(p)); },
+    e => { clearTimeout(watchTimer); geoError(e); },
+    geoOptions
+  );
+};
+$('unwatch').onclick = stopWatch;
+
+document.addEventListener('visibilitychange', () => {
+  log('visibility', { state: document.visibilityState });
+  if (document.hidden) stopCamera();
+});
+window.addEventListener('pagehide', () => { stopCamera(); stopWatch(); });
+
+$('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('report').value);
+    $('copy').textContent = 'Copied';
+  } catch {
+    $('report').select();
+    $('copy').textContent = document.execCommand('copy') ? 'Copied' : 'Press and hold the text to copy';
+  }
+};
+
+render();
+</script>
+</body>
+</html>
